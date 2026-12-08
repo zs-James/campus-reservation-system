@@ -24,3 +24,5 @@ application.yml
 
 # 忽略日志文件
 hs_err_pid*.log
+
+RedissonConfig.java
