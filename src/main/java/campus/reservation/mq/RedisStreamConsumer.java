@@ -1,218 +1,208 @@
 package campus.reservation.mq;
 
 import campus.reservation.common.constant.RedisConstants;
+import campus.reservation.common.constant.ReservationStatus;
+import campus.reservation.common.exception.BusinessException;
 import campus.reservation.config.RedisStreamConfig;
 import campus.reservation.entity.Reservation;
-import campus.reservation.entity.VenueSlotStock;
-import campus.reservation.mapper.ReservationMapper;
-import campus.reservation.mapper.VenueSlotStockMapper;
+import campus.reservation.service.DlqService;
+import campus.reservation.service.OrderTimeoutService;
 import cn.hutool.json.JSONUtil;
-import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import jakarta.annotation.PostConstruct;
+import jakarta.annotation.PreDestroy;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.domain.Range;
-import org.springframework.data.redis.connection.stream.*;
+import org.springframework.data.redis.connection.stream.Consumer;
+import org.springframework.data.redis.connection.stream.MapRecord;
+import org.springframework.data.redis.connection.stream.PendingMessage;
+import org.springframework.data.redis.connection.stream.PendingMessages;
+import org.springframework.data.redis.connection.stream.ReadOffset;
+import org.springframework.data.redis.connection.stream.StreamOffset;
+import org.springframework.data.redis.connection.stream.StreamReadOptions;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
+import java.lang.management.ManagementFactory;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-
+import java.util.concurrent.TimeUnit;
 
 /**
- * 编写消费者，监听Redis Stream消息
+ * 预约落库消费者（重构版）
+ *
+ * 修掉的问题：
+ *   1. 扣库存和插入订单不在同一事务 -> 现在都交给 ReservationPersistService 的 @Transactional 方法；
+ *   2. 扣库存没有 available > 0 条件 -> 已在 SQL 中加上，杜绝超卖；
+ *   3. 业务失败也 ACK -> 现在只有 persist 正常返回才 ACK；
+ *   4. "死信"只打日志 -> 现在真正写入 DlqService，写成功才 ACK；
+ *   5. 重试次数到顶后没有 continue，还会继续 claim -> 已加 continue；
+ *   6. 消费者名写死 consumer-1 -> 现在按 JVM/进程生成唯一名，多实例不会抢同一份 PEL。
  */
-@Component
 @Slf4j
+@Component
 @RequiredArgsConstructor
 public class RedisStreamConsumer {
 
+    private static final int MAX_DELIVERY = 3;
+
     private final StringRedisTemplate stringRedisTemplate;
-    private final VenueSlotStockMapper venueSlotStockMapper;
-    private final ReservationMapper reservationMapper;
+    private final ReservationPersistService persistService;
+    private final DlqService dlqService;
+    private final OrderTimeoutService orderTimeoutService;
 
+    /** 唯一消费者名：多实例部署时不会互相覆盖 Pending 列表归属 */
+    private final String consumerName = "consumer-" + ManagementFactory.getRuntimeMXBean().getName();
 
-    //创建一个单线程池去后台一直监听
-    private final ExecutorService executorService = Executors.newSingleThreadExecutor();
+    private final ExecutorService executor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "reservation-stream-consumer");
+        t.setDaemon(true);
+        return t;
+    });
 
     @PostConstruct
-    public void startConsume(){
-        executorService.submit(()->{
-            log.info("开始监听Redis Stream消息");
-
-            while (true){
-                try {
-                    //1.读取消息 xreadgroup group consumername count 1 block 2 streams key >
-                    List<MapRecord<String, Object, Object>> records = stringRedisTemplate.opsForStream().read(
-                            Consumer.from(RedisStreamConfig.GROUP_NAME, "consumer-1"),
-                            StreamReadOptions.empty().count(1).block(Duration.ofSeconds(2)),
-                            StreamOffset.create(RedisStreamConfig.STREAM_KEY, ReadOffset.lastConsumed())
-                    );
-
-                    //判断队列中是否有订单
-                    if (records != null && !records.isEmpty()){
-                        //队列中有订单，解析订单
-                        //遍历订单,防御性编程，以防后面一次从队列中获取的订单数据变多
-                        for (MapRecord<String, Object, Object> record : records) {
-                            processMessage(record);
-                        }
-                    }
-                } catch (Exception e) {
-                    log.error("读取stream消息异常", e);
-                }
-            }
-        });
+    public void start() {
+        executor.submit(this::loop);
+        log.info("预约 Stream 消费者启动，consumerName={}", consumerName);
     }
 
-    //处理消息(解析消息)
-    private void processMessage(MapRecord<String, Object, Object> record) {
-        try {
-            //2.获取消息体
-            Map<Object, Object> value = record.getValue();
+    @PreDestroy
+    public void stop() {
+        executor.shutdownNow();
+    }
 
-            //2.1.获取消息体中的预约对象
-            String jsonStr =(String) value.get("reservationData");
+    private void loop() {
+        while (!Thread.currentThread().isInterrupted()) {
+            try {
+                List<MapRecord<String, Object, Object>> records = stringRedisTemplate.opsForStream().read(
+                        Consumer.from(RedisStreamConfig.GROUP_NAME, consumerName),
+                        StreamReadOptions.empty().count(10).block(Duration.ofSeconds(2)),
+                        StreamOffset.create(RedisStreamConfig.STREAM_KEY, ReadOffset.lastConsumed()));
 
-            //2.2.将json字符串转换为Reservation对象
-            Reservation reservation = JSONUtil.toBean(jsonStr, Reservation.class);
-
-            //3.扣减mysql中的库存
-            int updateRows = venueSlotStockMapper.update(
-                    null,
-                    new LambdaUpdateWrapper<VenueSlotStock>()
-                            .setSql("available = available - 1")
-                            .eq(VenueSlotStock::getVenueId, reservation.getVenueId())
-                            .eq(VenueSlotStock::getReserveDate, reservation.getReserveDate())
-                            .eq(VenueSlotStock::getSlotId, reservation.getSlotId())
-            );
-
-            //判断库存是否扣减成功
-            if (updateRows == 0){
-                //库存扣减失败
-                log.error("数据库库存不足，订单号：{}", reservation.getOrderNo());
-                //redis库存回滚
-                stringRedisTemplate.opsForValue().increment(RedisConstants.STOCK_VENUE_PREFIX + reservation.getVenueId() + ":date:" + reservation.getReserveDate() + ":slot:" + reservation.getSlotId());
-            }else {
-                //库存扣减成功，新增预约订单
-                reservationMapper.insert(reservation);
-                log.info("新增预约订单成功，订单号：{}", reservation.getOrderNo());
+                if (records != null) {
+                    records.forEach(this::handle);
+                }
+            } catch (Exception e) {
+                // 单次读失败不能让消费线程退出
+                log.error("读取 Stream 异常，2 秒后重试", e);
+                sleepQuietly(2000);
             }
-
-            //4.确认消息（ACK）xack key group consumer id
-            stringRedisTemplate.opsForStream().acknowledge(RedisStreamConfig.STREAM_KEY, RedisStreamConfig.GROUP_NAME, record.getId());
-        } catch (Exception e) {
-            log.error("处理消息失败，消息id：{}", record.getId(), e);
-
-            /*//判断重试次数
-            //获取这条消息的投递次数(delivery count)
-            PendingMessagesSummary summary = stringRedisTemplate.opsForStream().pending(
-                    RedisStreamConfig.STREAM_KEY,
-                    RedisStreamConfig.GROUP_NAME
-            );
-            //单独查出这条消息的投递次数（这里用伪代码说明逻辑，实际可查单条pending）
-            long deliveryCount = getDeliveryCount(record.getId().toString());
-
-            if (deliveryCount >= 3){
-                log.error("消息 {} 重试超过 3 次，转入死信队列（DLQ）", record.getId());
-                //直接ack，防止消息重复处理
-                stringRedisTemplate.opsForStream().acknowledge(RedisStreamConfig.STREAM_KEY, RedisStreamConfig.GROUP_NAME, record.getId());
-            }*/
-
-            //如果不足 3 次，就不 ACK，留给定时任务去 Pending List 里重新捞它
         }
     }
 
-    /**
-     * 获取消息的投递次数
-     * @param messageId 消息id
-     * @return 消息的投递次数
-     */
-    private long getDeliveryCount(String messageId) {
+    /** 处理一条消息：成功 ACK，失败保留在 Pending 等待重试 */
+    private void handle(MapRecord<String, Object, Object> record) {
+        Reservation reservation = null;
         try {
-            //查询指定Id的pending消息
-            PendingMessages pendingMessages = stringRedisTemplate.opsForStream().pending(
-                    RedisStreamConfig.STREAM_KEY,
-                    RedisStreamConfig.GROUP_NAME,
-                    Range.just(messageId),
-                    1L
-            );
+            String json = String.valueOf(record.getValue().get("reservationData"));
+            reservation = JSONUtil.toBean(json, Reservation.class);
 
-            if (pendingMessages != null && !pendingMessages.isEmpty()){
-                return pendingMessages.get(0).getTotalDeliveryCount();
+            persistService.persist(reservation);
+            ack(record.getId().getValue());
+        } catch (BusinessException e) {
+            if (ReservationPersistService.ERR_STOCK_EMPTY.equals(e.getMessage())) {
+                // 库存不足：重试没有意义，直接进死信并结束该订单
+                log.warn("消息 {} 数据库库存不足，转入死信", record.getId());
+                deadEnd(record, "DB_STOCK_EMPTY");
+            } else if (ReservationPersistService.ERR_ORDER_EXPIRED.equals(e.getMessage())) {
+                // 订单已过期：按 EXPIRED 收尾并归还 Redis 库存，然后 ACK，避免无意义重试
+                if (reservation != null) {
+                    orderTimeoutService.expire(reservation.getOrderNo());
+                }
+                ack(record.getId().getValue());
+            } else {
+                // 其它业务异常（订单不存在 / 状态已变）多数也不可重试，但保留重试机会
+                log.warn("消息 {} 处理失败：{}", record.getId(), e.getMessage());
             }
-        } catch (NumberFormatException e) {
-            log.error("获取消息投递次数失败",e);
+        } catch (Exception e) {
+            log.error("消息 {} 处理异常，等待重试", record.getId(), e);
         }
-        return 0;
+    }
+
+    private void deadEnd(MapRecord<String, Object, Object> record, String reason) {
+        try {
+            Reservation reservation = JSONUtil.toBean(
+                    String.valueOf(record.getValue().get("reservationData")), Reservation.class);
+            dlqService.markFailed(reservation.getOrderNo(), reason);
+            if (dlqService.push(record, reason)) {
+                ack(record.getId().getValue());
+            }
+        } catch (Exception e) {
+            log.error("转入死信失败，消息 {} 保持未 ACK", record.getId(), e);
+        }
+    }
+
+    private void ack(String recordId) {
+        stringRedisTemplate.opsForStream()
+                .acknowledge(RedisStreamConfig.STREAM_KEY, RedisStreamConfig.GROUP_NAME, recordId);
     }
 
     /**
-     * 定时处理 Pending List (死信重试)
-     * 每分钟执行一次
+     * 处理 Pending List：每分钟扫描一次
+     *  - 投递次数 >= 3：写死信 + ACK，然后 continue（原代码漏了 continue，会继续往下 claim）
+     *  - 闲置超过 60s：claim 回来重新处理
      */
-    @Scheduled(fixedDelay = 60000)
-    public void  processPendingMessage(){
+    @Scheduled(fixedDelay = 60_000)
+    public void retryPending() {
+        PendingMessages pending;
         try {
-            //1.查询 pending-list里的消息
-            // 参数说明：Consumer Group, Stream Key, 查询范围（- 到 + 表示所有）, 每次拉取的数量
-            PendingMessages pendingMessages = stringRedisTemplate.opsForStream().pending(
+            pending = stringRedisTemplate.opsForStream().pending(
                     RedisStreamConfig.GROUP_NAME,
                     RedisStreamConfig.STREAM_KEY,
-                    Range.unbounded(),// 查询所有消息(- 到 +)
-                    10L// 每次拉取10条消息
-            );
-
-            //判断是否有积压消息 pendingMessages == null 永远为false，因为如果队列里没有积压消息，它返回的是一个空的 PendingMessages 对象（里面的 size() 为 0），而不是 null
-            if (pendingMessages.isEmpty()){
-                //如果没有积压消息，直接返回
-                return;
-            }
-
-            log.info("发现 {} 条未确认的 Pending 消息，准备重试处理", pendingMessages.size());
-
-            //2.遍历积压消息，重新入队
-            for (PendingMessage pendingMessage : pendingMessages) {
-                //获取重试次数
-                long deliveryCount = pendingMessage.getTotalDeliveryCount();
-
-                //如果重试次数超过3次，转入死信队列（已记录日志代替）
-                if (deliveryCount >= 3){
-                    log.error("消息 {} 重试超过 3 次，转入死信队列（DLQ）", pendingMessage.getId());
-
-                    //强制ack
-                    stringRedisTemplate.opsForStream().acknowledge(
-                            RedisStreamConfig.STREAM_KEY,
-                            RedisStreamConfig.GROUP_NAME,
-                            pendingMessage.getId()
-                    );
-                }
-                //没有超过3次，判断闲置时间是否超过60s
-                //2.1.检查消息的闲置时间（elapsedTime），如果超过了60秒还没ACK，大概率是异常了
-                if (pendingMessage.getElapsedTimeSinceLastDelivery().getSeconds() > 60){
-                    //3.把消息Claim（认领）过来，意思是不管这条消息之前是谁处理的，现在交给我（consumer-1）处理
-                    List<MapRecord<String, Object, Object>> claimedRecords = stringRedisTemplate.opsForStream().claim(
-                            RedisStreamConfig.STREAM_KEY,
-                            RedisStreamConfig.GROUP_NAME,
-                            "consumer-1",// 消费者名称
-                            Duration.ofSeconds(60),// 安全阈值，只有限制时间超过此值的消息才会被认领
-                            pendingMessage.getId()//要认领的消息id
-                    );
-
-                    //4.重新执行处理逻辑claimedRecords != null永远为true，原因跟上面那个一样
-                    if (!claimedRecords.isEmpty()) {
-                        for (MapRecord<String, Object, Object> record : claimedRecords) {
-                            processMessage(record);
-                        }
-                    }
-                }
-            }
+                    Range.unbounded(),
+                    100L);
         } catch (Exception e) {
-            log.error("处理 Pending 消息异常", e);
+            log.error("读取 Pending 列表失败", e);
+            return;
+        }
+        if (pending == null || pending.isEmpty()) {
+            return;
+        }
+
+        for (PendingMessage pm : pending) {
+            long deliveryCount = pm.getTotalDeliveryCount();
+
+            if (deliveryCount >= MAX_DELIVERY) {
+                List<MapRecord<String, Object, Object>> claimed = claim(pm);
+                if (!claimed.isEmpty()) {
+                    deadEnd(claimed.get(0), "RETRY_EXCEEDED:" + deliveryCount);
+                }
+                continue;   // 关键：处理完必须 continue，否则会继续走 claim 逻辑
+            }
+
+            if (pm.getElapsedTimeSinceLastDelivery().getSeconds() < 60) {
+                continue;
+            }
+            List<MapRecord<String, Object, Object>> claimed = claim(pm);
+            claimed.forEach(this::handle);
+        }
+    }
+
+    private List<MapRecord<String, Object, Object>> claim(PendingMessage pm) {
+        try {
+            return stringRedisTemplate.opsForStream().claim(
+                    RedisStreamConfig.STREAM_KEY,
+                    RedisStreamConfig.GROUP_NAME,
+                    consumerName,
+                    Duration.ofSeconds(60),
+                    pm.getId());
+        } catch (Exception e) {
+            log.error("认领消息 {} 失败", pm.getId(), e);
+            return List.of();
+        }
+    }
+
+    private void sleepQuietly(long millis) {
+        try {
+            TimeUnit.MILLISECONDS.sleep(millis);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
     }
 }
+
+

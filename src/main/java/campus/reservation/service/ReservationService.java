@@ -5,34 +5,23 @@ import campus.reservation.dto.AdminReservationQueryDTO;
 import campus.reservation.dto.ReservationCreateDTO;
 import campus.reservation.dto.ReservationQueryDto;
 import campus.reservation.vo.ReservationVO;
-import org.yaml.snakeyaml.events.Event;
 
 public interface ReservationService {
+
     /**
-     * 用户预约
-     * @param reservationCreateDTO the reservation create dto
+     * 用户预约（异步）
+     * 返回 status = 0(INIT) 的订单，前端用 orderNo 轮询结果。
      */
     ReservationVO makeReservation(ReservationCreateDTO reservationCreateDTO);
 
-    /**
-     * 用户取消预约
-     */
     void cancelReservation(Long reservationId);
 
-    /**
-     * 用户查询我的预约(分页)
-     */
     PageResult getMyReservations(ReservationQueryDto reservationQueryDto);
 
-    /**
-     * 查看预约详情
-     * @param id
-     * @return
-     */
     ReservationVO reservationVOResult(Long id);
 
-    /**
-     * 管理端预约记录分页查询
-     */
+    /** 按订单号查询（给前端轮询下单结果用） */
+    ReservationVO getByOrderNo(String orderNo);
+
     PageResult page(AdminReservationQueryDTO queryDTO);
 }

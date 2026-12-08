@@ -31,7 +31,7 @@ public class StockPreheatTask {
         //1.尝试获取分布式锁
         RLock lock = redissonClient.getLock(RedisConstants.LOCK_PREHEAT_STOCK);
 
-        //尝试枷锁：最多等待0s（抢不到直接走），只有时间默认30s（看门狗）
+        //尝试加锁：最多等待0s（抢不到直接走），只有时间默认30s（看门狗）
         boolean isLock = false;
         try {
             isLock = lock.tryLock(0, -1, TimeUnit.SECONDS);

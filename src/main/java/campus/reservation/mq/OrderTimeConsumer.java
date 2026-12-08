@@ -1,113 +1,71 @@
 package campus.reservation.mq;
 
 import campus.reservation.common.constant.RedisConstants;
-import campus.reservation.entity.Reservation;
-import campus.reservation.entity.VenueSlotStock;
-import campus.reservation.mapper.ReservationMapper;
-import campus.reservation.mapper.VenueSlotStockMapper;
-import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
+import campus.reservation.service.OrderTimeoutService;
 import jakarta.annotation.PostConstruct;
+import jakarta.annotation.PreDestroy;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.apache.tomcat.util.descriptor.web.WebXml;
 import org.redisson.api.RBlockingDeque;
 import org.redisson.api.RedissonClient;
-import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Component;
-import org.springframework.transaction.annotation.Transactional;
 
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * 延迟队列的监听器(订单超时取消消息的消费者)
+ * 延迟队列消费者（重构版）
+ *
+ * 修掉的问题：
+ *   1. 原来 @Transactional 加在 private + 自调用方法上，事务不生效 -> 现在委托给 OrderTimeoutService；
+ *   2. 原来只 catch InterruptedException，其它异常（比如 NPE）会让线程直接退出，
+ *      从此再没有任何订单被关单 -> 现在 catch Throwable 并继续循环；
+ *   3. 删掉无用 import（org.apache.tomcat.util.descriptor.web.WebXml）。
+ *
+ * 另外：take() 本身支持阻塞中断，无需 while(true) + sleep。
  */
 @Slf4j
 @Component
 @RequiredArgsConstructor
 public class OrderTimeConsumer {
-    private final RedissonClient redissonClient;
-    private final ReservationMapper reservationMapper;
-    private final VenueSlotStockMapper venueSlotStockMapper;
-    private final StringRedisTemplate stringRedisTemplate;
 
-    //创建一个单线程的线程池
-    private final ExecutorService executorService = Executors.newSingleThreadExecutor();
+    private final RedissonClient redissonClient;
+    private final OrderTimeoutService orderTimeoutService;
+
+    private final ExecutorService executor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "order-timeout-consumer");
+        t.setDaemon(true);
+        return t;
+    });
 
     @PostConstruct
-    public void startConsume(){
-        executorService.submit(()->{
-            log.info("Redisson 延迟队列(订单超时监听)启动...");
-
-            //获取阻塞队列，如果没有消息，这里会自动阻塞灯带
-            RBlockingDeque<Object> blockingDeque = redissonClient.getBlockingDeque(RedisConstants.ORDER_DELAY_QUEUE);
-
-            while (true){
-                try {
-                    //阻塞等待的消费者用take()拿到订单号（也就是阻塞队列里的数据）
-                    String orderNo = (String) blockingDeque.take();
-                    log.info("检测到超时订单出队，订单号：{}", orderNo);
-                    processOrderTimeOut(orderNo);
-                } catch (InterruptedException e) {
-                    log.error("订单超时监听任务执行异常", e);
-                }
-            }
-        });
+    public void start() {
+        executor.submit(this::loop);
+        log.info("Redisson 延迟队列（订单超时）监听启动");
     }
 
-    /**
-     * 处理订单超时逻辑
-     * @param orderNo
-     */
-    @Transactional
-    private void processOrderTimeOut(String orderNo) {
-        //1.根据订单号查询订单
-        Reservation reservation = reservationMapper.selectOne(
-                new LambdaUpdateWrapper<Reservation>()
-                        .eq(Reservation::getOrderNo, orderNo)
-        );
+    @PreDestroy
+    public void stop() {
+        executor.shutdownNow();
+    }
 
-        //检查订单是否存在
-        if (reservation == null){
-            log.info("订单不存在，订单号：{}", orderNo);
-            return;
+    private void loop() {
+        RBlockingDeque<Object> deque = redissonClient.getBlockingDeque(RedisConstants.ORDER_DELAY_QUEUE);
+        while (!Thread.currentThread().isInterrupted()) {
+            try {
+                Object orderNo = deque.take();
+                if (orderNo == null) {
+                    continue;
+                }
+                log.info("超时订单出队：{}", orderNo);
+                orderTimeoutService.expire(orderNo.toString());
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            } catch (Throwable t) {
+                // 单条订单异常绝不能让监听线程死掉
+                log.error("处理超时订单异常，继续监听", t);
+            }
         }
-
-        //2.检查订单状态，如果已经不是1（已预约），说明用户已经取消或支付，无需处理
-        if (reservation.getStatus() != 1){
-            log.info("订单状态不是1（已预约），无需处理，订单号：{}", orderNo);
-            return;
-        }
-
-        //3.更新订单状态为3（已过期）
-        //采用乐观锁思想，where id = ? and status = 1
-        Reservation reservation1 = new Reservation();
-        reservation1.setStatus(3);
-        reservation1.setActiveFlag(null);//释放唯一索引
-        int updateRows = reservationMapper.update(reservation1,
-                new LambdaUpdateWrapper<Reservation>()
-                        .eq(Reservation::getId, reservation.getId())
-                        .eq(Reservation::getStatus, 1));
-
-        // 如果并发下被别人改了状态，直接退出
-        if (updateRows == 0){
-            return;
-        }
-
-        //4.退还mysql库存
-        venueSlotStockMapper.update(null,
-                new LambdaUpdateWrapper<VenueSlotStock>()
-                        .setSql("available = available + 1")
-                        .eq(VenueSlotStock::getVenueId, reservation.getVenueId())
-                        .eq(VenueSlotStock::getReserveDate, reservation.getReserveDate())
-                        .eq(VenueSlotStock::getSlotId, reservation.getSlotId()));
-
-        //5.退还redis库存
-        stringRedisTemplate.opsForValue().increment(RedisConstants.STOCK_VENUE_PREFIX + reservation.getVenueId() + ":date:" + reservation.getReserveDate() + ":slot:" + reservation.getSlotId());
-
-        //6.删除场地前端缓存
-        stringRedisTemplate.delete(RedisConstants.VENUE_SLOTS_PREFIX + reservation.getVenueId() + ":" +reservation.getReserveDate());
-
-        log.info("订单 {} 超时自动取消处理完成，库存已退还", orderNo);
     }
 }

@@ -1,97 +1,100 @@
 package campus.reservation.interceptor;
 
+import campus.reservation.common.result.Result;
 import campus.reservation.common.utils.JwtUtil;
 import campus.reservation.common.utils.UserContext;
 import campus.reservation.entity.User;
 import campus.reservation.mapper.UserMapper;
+import campus.reservation.service.TokenVersionService;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import io.jsonwebtoken.Claims;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import lombok.RequiredArgsConstructor;
-import org.jboss.marshalling.util.ShortFieldPutter;
 import org.springframework.stereotype.Component;
 import org.springframework.web.servlet.HandlerInterceptor;
 
+import java.io.IOException;
+
+/**
+ * 鉴权拦截器（改进版）
+ *
+ * 相比原实现修掉了 4 个问题：
+ * 1. 校验顺序：先解析 -> 查用户 -> 校验状态 -> 校验版本 -> 校验角色，**全部通过后才写 ThreadLocal**；
+ * 2. 原来 return false 之前已经写入 UserContext，afterCompletion 不会执行，线程复用时会造成"串号"；
+ *    现在所有失败分支都先 UserContext.remove()；
+ * 3. 每个请求都校验用户是否被禁用（原来只在 admin 路径查库）；
+ * 4. 失败时返回统一 JSON 而不是空 body，前端能拿到提示。
+ */
 @Component
 @RequiredArgsConstructor
 public class JwtInterceptor implements HandlerInterceptor {
 
+    private static final String ADMIN_PREFIX = "/api/admin/";
+
     private final JwtUtil jwtUtil;
     private final UserMapper userMapper;
+    private final TokenVersionService tokenVersionService;
+    private final ObjectMapper objectMapper;
+
     @Override
-    public boolean preHandle(HttpServletRequest request, HttpServletResponse response, Object handler) throws Exception {
-        // 1. 获取请求头中的 Token
+    public boolean preHandle(HttpServletRequest request, HttpServletResponse response, Object handler)
+            throws Exception {
+        // 防御性清理：Tomcat 线程池会复用线程，上一条请求残留必须清掉
+        UserContext.remove();
+
         String token = request.getHeader("Authorization");
-
-        // 2. 如果没带 Token 或为空，直接拦截
-        if (token == null || token.trim().isEmpty()) {
-            response.setStatus(401);
-            return false;
+        if (token == null || token.isBlank()) {
+            return reject(response, 401, "未登录或登录已过期");
         }
-
-        // 3. 兼容前端带 "Bearer " 前缀的情况
         if (token.startsWith("Bearer ")) {
             token = token.substring(7);
         }
 
-        //System.out.println("Token: " + token);
-        // 4. 校验 Token 是否有效
-        if (!jwtUtil.validateToken(token)) {
-            response.setStatus(401); // Token 过期或伪造
-            return false;
-        }
-
-        // 5. 解析出 userId 存入 ThreadLocal
+        Claims claims;
         try {
-            Long userId = jwtUtil.getUserIdFromToken(token);
-            UserContext.setUserId(userId);
-
-            //如果是 /api/admin/ 开头的请求，校验是不是管理员
-            String requestURI = request.getRequestURI();
-            if (requestURI.startsWith("/api/admin/")){
-                User user = userMapper.selectById(userId);
-                if (user == null || user.getRole() != 1 ){
-                    response.setStatus(403);// 403 Forbidden 代表权限不足
-                }
-            }
-
-
-            return true; // 放行
+            claims = jwtUtil.parse(token);
         } catch (Exception e) {
-            response.setStatus(401);
-            return false;
+            return reject(response, 401, "登录已过期，请重新登录");
         }
+
+        Long userId = jwtUtil.getUserId(claims);
+        int tokenVersion = jwtUtil.getTokenVersion(claims);
+
+        User user = userMapper.selectById(userId);
+        if (user == null) {
+            return reject(response, 401, "账号不存在");
+        }
+        if (user.getStatus() == null || user.getStatus() != 1) {
+            return reject(response, 401, "账号已被禁用，请联系管理员");
+        }
+        int currentVersion = tokenVersionService.getVersion(userId);
+        if (tokenVersion != currentVersion) {
+            // 改过密码 / 主动退出 / 被踢下线
+            return reject(response, 401, "登录状态已失效，请重新登录");
+        }
+        if (request.getRequestURI().startsWith(ADMIN_PREFIX)
+                && (user.getRole() == null || user.getRole() != 1)) {
+            return reject(response, 403, "无管理员权限");
+        }
+
+        // 所有校验通过，最后才写入上下文
+        UserContext.setUserId(userId);
+        return true;
     }
 
-        /*String token = request.getHeader("Authorization");
-
-        if (token == null || token.trim().isEmpty()) {
-            System.out.println("拦截：Token 为空");
-            response.setStatus(401);
-            return false;
-        }
-
-        if (token.startsWith("Bearer ")) {
-            token = token.substring(7);
-        }
-
-        try {
-            // 校验 Token，如果解析失败会直接跳到 catch 块
-            Long userId = jwtUtil.getUserIdFromToken(token);
-            UserContext.setUserId(userId);
-            System.out.println("拦截器放行，当前用户ID: " + userId);
-            return true; // 放行
-        } catch (Exception e) {
-            // 【关键】：把具体的异常打印出来
-            System.out.println("Token 解析失败，具体原因: " + e.getMessage());
-            e.printStackTrace();
-            response.setStatus(401);
-            return false;
-        }
-    }*/
-
     @Override
-    public void afterCompletion(HttpServletRequest request, HttpServletResponse response, Object handler, Exception ex) {
-        // 6. 请求结束，清理 ThreadLocal 防止内存泄漏
+    public void afterCompletion(HttpServletRequest request, HttpServletResponse response,
+                                Object handler, Exception ex) {
         UserContext.remove();
     }
+
+    private boolean reject(HttpServletResponse response, int status, String message) throws IOException {
+        UserContext.remove();
+        response.setStatus(status);
+        response.setContentType("application/json;charset=UTF-8");
+        response.getWriter().write(objectMapper.writeValueAsString(Result.error(message)));
+        return false;
+    }
 }
+

@@ -10,10 +10,7 @@ import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.web.bind.annotation.PostMapping;
-import org.springframework.web.bind.annotation.RequestBody;
-import org.springframework.web.bind.annotation.RequestMapping;
-import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.bind.annotation.*;
 
 @RestController
 @RequestMapping("/api/auth")
@@ -27,7 +24,8 @@ public class AuthController {
     @Operation(summary = "用户注册")
     @PostMapping("/register")
     public Result<Void> register(@Valid @RequestBody RegisterDTO dto) {
-        log.info("用户注册: {}", dto);
+        // 注意：不要打印 dto 本身。@Data 的 toString() 会把密码打出来。
+        log.info("用户注册，username={}", dto.getUsername());
         userService.register(dto);
         return Result.success();
     }
@@ -35,13 +33,14 @@ public class AuthController {
     @Operation(summary = "用户登录")
     @PostMapping("/login")
     public Result<LoginVO> login(@Valid @RequestBody LoginDTO dto) {
-        log.info("用户登录: {}", dto);
+        log.info("用户登录，username={}", dto.getUsername());
         return Result.success(userService.login(dto));
     }
 
-   /* @GetMapping("/test")
-    public Result<String> test() {
-        log.info("测试接口");
-        return Result.success("test");
-    }*/
+    @Operation(summary = "退出登录（使当前用户所有 Token 失效）")
+    @PostMapping("/logout")
+    public Result<Void> logout() {
+        userService.logout();
+        return Result.success();
+    }
 }
